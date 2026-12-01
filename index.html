@@ -74,6 +74,7 @@
       <div class="stat"><div class="k">Last send time</div><div class="v" id="sTime">–</div></div>
       <div class="stat"><div class="k">Link MTU</div><div class="v" id="sMtu">–</div></div>
       <div class="stat"><div class="k">Link</div><div class="v" id="sLink">–</div></div>
+      <div class="stat"><div class="k">Heartbeat</div><div class="v" id="sBeat">–</div></div>
     </div>
     <canvas id="preview"></canvas>
   </div>
@@ -83,7 +84,8 @@
     <pre id="log"></pre>
   </div>
 
-  <p class="note">This page only sends the parts of the shared window that the phone asks for. If the shared window closes, the phone stops the running macro.</p>
+  <p class="note">This page only sends the parts of the shared window that the phone asks for. If the shared window closes, the phone stops the running macro. If the link to the phone drops instead, the macro runs its On OCR Lost safety blocks.</p>
+  <p class="note">Keep this tab alive: Chrome's Memory Saver can discard background tabs, which the phone sees as a lost link. Add this site under Settings → Performance → Memory Saver → <em>Always keep these sites active</em>.</p>
 </main>
 
 <script>
@@ -92,8 +94,10 @@
   const TX_UUID = '7a5e0002-3c1b-4f6d-9b8e-2d5f51494d59'; // phone -> page (notify)
   const RX_UUID = '7a5e0003-3c1b-4f6d-9b8e-2d5f51494d59'; // page -> phone (write)
   const HELLO = 0x01, HEARTBEAT = 0x02, ENDED = 0x03, CHUNK = 0x10, SIGNAL = 0x20;
+  // ENDED reasons (v5): the window/sharing ended on purpose, or this page lost its link to the phone.
+  const ENDED_WINDOW = 0, ENDED_LINK = 1;
   const FMT_JPEG = 1, FMT_PNG = 2, FMT_ERROR = 3;
-  const PROTOCOL_VERSION = 4; // 4: frame age (ag) + fresh-frame requests (fr)
+  const PROTOCOL_VERSION = 5; // 4: frame age (ag) + fresh-frame requests (fr); 5: ENDED reason + cfg
   const FMT_HAS_AGE = 0x80, AGE_UNKNOWN = 0xFFFF, MAX_FRESH_WAIT_MS = 1000;
   const RTC_CHUNK = 64 * 1024; // largest DataChannel message we send
   const FLAG_LAST = 1, FLAG_FIRST = 2;
@@ -115,6 +119,10 @@
   let msgId = 1, captures = 0;
   let incoming = [];
   let manualDisconnect = false;
+  /** The running macro needs the Wi-Fi link (phone's `cfg`): losing it ends sharing instead of falling back to Bluetooth. */
+  let wifiRequired = false;
+  /** Date.now() of the last heartbeat the phone accepted; 0 = none yet. */
+  let lastBeatOk = 0;
 
   // ---------------------------------------------------------------- Bluetooth
 
@@ -160,11 +168,15 @@
   }
 
   /*
-   * Losing the phone (Bluetooth, or an open Wi-Fi link) ends the session: stop sharing the game
-   * window and disconnect, rather than quietly reconnecting. Click Connect to start again.
+   * Losing the phone over Bluetooth (or an open Wi-Fi link the macro requires) ends the session:
+   * stop sharing the game window and disconnect, rather than quietly reconnecting. Click Connect
+   * to start again. The phone treats it as a lost link and runs the macro's On OCR Lost blocks.
    */
   async function onDisconnected() {
     rx = tx = null;
+    wifiRequired = false;
+    lastBeatOk = 0;
+    updateBeat();
     resetLink();
     closeRtc();
     $('step1').classList.remove('done');
@@ -179,16 +191,25 @@
     log('Bluetooth link lost; disconnected and stopped sharing');
   }
 
-  /** An open Wi-Fi link dropped: tell the phone sharing ended (over Bluetooth), then disconnect. */
+  /**
+   * An open Wi-Fi link dropped. If the running macro can live with Bluetooth, keep going over it
+   * (the phone negotiates Wi-Fi again when it can). If it requires Wi-Fi, tell the phone the link
+   * is lost (over Bluetooth) so it runs its safety blocks, then stop sharing and disconnect.
+   */
   let endingSession = false;
   async function onWifiLost() {
+    if (!wifiRequired) {
+      log('Wi-Fi link lost; carrying on over Bluetooth (slower)');
+      updateLink();
+      return;
+    }
     if (endingSession) return;
     endingSession = true;
     try {
-      log('Wi-Fi link lost; disconnecting and stopping sharing');
+      log('Wi-Fi link lost and the macro requires it; disconnecting and stopping sharing');
       if (track) {
         track.stop();
-        if (rx) await Promise.race([write(new Uint8Array([ENDED]), true), waitTicks(2)]);
+        if (rx) await Promise.race([write(new Uint8Array([ENDED, ENDED_LINK]), true), waitTicks(2)]);
         cleanupShare();
         setStatus($('shareStatus'), 'Stopped sharing: the Wi-Fi link to the phone was lost', 'err');
       }
@@ -239,6 +260,11 @@
   /** `via` is where the message came from ('ble' or 'rtc'); a capture is answered the same way. */
   function handleMessage(m, via) {
     if (m.t === 'mtu') { mtu = m.v; $('sMtu').textContent = mtu; }
+    else if (m.t === 'cfg') {
+      const req = m.wr === 1;
+      if (req !== wifiRequired) log(req ? 'The running macro requires the Wi-Fi link' : 'Wi-Fi link optional (falls back to Bluetooth)');
+      wifiRequired = req;
+    }
     else if (m.t === 'cap') { activeCap = m.id; handleCapture(m, via); }
     else if (m.t === 'rtc-offer') { onRtcOffer(m); }
     else if (m.t === 'rtc-close') {
@@ -288,12 +314,15 @@
         const item = controlQueue.length ? controlQueue.shift() : dataQueue.shift();
         const stale = item.cap !== null && item.cap !== activeCap;
         const broken = item.msg !== null && item.msg === abortedMsg;
+        let ok = false;
         if (rx && !stale && !broken) {
           try {
             await writeOnce(item.bytes);
+            ok = true;
           } catch (e) {
             try {
               await writeOnce(item.bytes); // one retry: the stack may just have been busy
+              ok = true;
             } catch (e2) {
               log('Write failed: ' + e2.message);
               // A frame missing a chunk can never be reassembled: skip the rest of it.
@@ -301,7 +330,7 @@
             }
           }
         }
-        item.resolve();
+        item.resolve(ok);
       }
     } finally {
       pumping = false;
@@ -515,7 +544,16 @@
     const p = new Uint8Array(7); p[0] = HEARTBEAT; p[1] = track && track.readyState === 'live' ? 1 : 0;
     u16(p, 2, w); u16(p, 4, h); p[6] = PROTOCOL_VERSION;
     heartbeatQueued = true;
-    write(p, true).then(() => { heartbeatQueued = false; });
+    write(p, true).then((ok) => { heartbeatQueued = false; if (ok) lastBeatOk = Date.now(); });
+  }
+
+  /** Shows how long ago the phone last accepted a heartbeat; over 3s is trouble (it gives up at 8s). */
+  function updateBeat() {
+    const el = $('sBeat');
+    if (!rx) { el.textContent = '–'; el.style.color = ''; return; }
+    const ago = lastBeatOk ? (Date.now() - lastBeatOk) / 1000 : Infinity;
+    el.textContent = ago === Infinity ? 'waiting' : ago < 2 ? 'ok' : Math.floor(ago) + 's ago';
+    el.style.color = ago >= 3 ? 'var(--warn)' : '';
   }
 
   // Timers in a worker aren't throttled when this tab is in the background behind the game.
@@ -523,6 +561,7 @@
   let tickWaiters = [];
   worker.onmessage = () => {
     sendHeartbeat();
+    updateBeat();
     const ready = tickWaiters.filter(w => --w.n <= 0);
     tickWaiters = tickWaiters.filter(w => w.n > 0);
     ready.forEach(w => w.resolve());
@@ -559,18 +598,19 @@
     $('shareBtn').textContent = 'Stop sharing';
     log('Sharing ' + (track.label || 'window'));
     sendHello();
+    holdWakeLock();
   }
 
   function onEnded() {
     log('Shared window closed');
-    write(new Uint8Array([ENDED]), true);
+    write(new Uint8Array([ENDED, ENDED_WINDOW]), true);
     cleanupShare();
     setStatus($('shareStatus'), 'The shared window was closed. Slimy stops macros that need it.', 'err');
   }
 
   function stopSharing() {
     if (track) track.stop();
-    write(new Uint8Array([ENDED]), true);
+    write(new Uint8Array([ENDED, ENDED_WINDOW]), true);
     cleanupShare();
     setStatus($('shareStatus'), 'Not sharing');
   }
@@ -579,6 +619,7 @@
     if (frameReader) { frameReader.cancel().catch(() => {}); frameReader = null; }
     if (latestFrame) { latestFrame.close(); latestFrame = null; }
     track = null; stream = null; imageCapture = null;
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     if (video) { video.srcObject = null; video = null; }
     $('step2').classList.remove('done');
     $('shareBtn').textContent = 'Share window';
@@ -738,7 +779,21 @@
     else connect();
   });
   $('shareBtn').addEventListener('click', share);
-  window.addEventListener('beforeunload', () => { if (track) write(new Uint8Array([ENDED]), true); });
+  window.addEventListener('beforeunload', () => { if (track) write(new Uint8Array([ENDED, ENDED_WINDOW]), true); });
+
+  /*
+   * Best effort: keep the display awake while sharing (only works while this tab is visible).
+   * The phone's keyboard input normally keeps the computer awake anyway.
+   */
+  let wakeLock = null;
+  async function holdWakeLock() {
+    if (!track || wakeLock || !('wakeLock' in navigator) || document.hidden) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (e) { /* not allowed right now */ }
+  }
+  document.addEventListener('visibilitychange', holdWakeLock);
 })();
 </script>
 </body>
